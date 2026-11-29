@@ -13,11 +13,20 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
-import av
 import cv2
 import numpy as np
 import streamlit as st
-from streamlit_webrtc import VideoProcessorBase, WebRtcMode, webrtc_streamer
+
+try:
+    import av
+    from streamlit_webrtc import VideoProcessorBase, WebRtcMode, webrtc_streamer
+    WEBRTC_AVAILABLE = True
+except ImportError:
+    av = None
+    VideoProcessorBase = object
+    WebRtcMode = None
+    webrtc_streamer = None
+    WEBRTC_AVAILABLE = False
 
 APP_DIR = Path(__file__).resolve().parent
 MAX_UPLOAD_BYTES = 15 * 1024 * 1024
@@ -128,7 +137,7 @@ class LiveANPRVideoProcessor(VideoProcessorBase):
                 "processing": self._processing
             }
 
-    def recv(self, frame: av.VideoFrame) -> av.VideoFrame:
+    def recv(self, frame: Any) -> Any:
         image = frame.to_ndarray(format="bgr24")
         current_time = time.monotonic()
         with self._state_lock:
@@ -250,6 +259,10 @@ def _render_live_camera_status_fragment(context: Any) -> None:
 
 
 def _render_live_camera() -> None:
+    if not WEBRTC_AVAILABLE:
+        st.warning("WebRTC live camera is available on Streamlit Cloud. In this local preview, please use the 'Mobile Camera', 'Upload Image', or 'Test Sample Cars' tabs.")
+        return
+
     st.subheader("LIVE CAMERA")
     st.write(
         "This is browser-to-server WebRTC video from the device using this page, "
@@ -388,24 +401,242 @@ def _render_records(records: list[dict], height: int = 360) -> None:
         st.info("No detection records match these filters.")
 
 
+def _process_and_show_image(img_bytes: bytes, caption: str) -> None:
+    """Helper to process an image and update the latest detection banner."""
+    try:
+        image = decode_uploaded_image(img_bytes)
+    except ValueError as exc:
+        st.error(str(exc))
+        return
+
+    with st.spinner("Running YOLOv8 + EasyOCR detection pipeline..."):
+        try:
+            engine = get_anpr_engine()
+            result = engine.process_image(image, log_to_db=True, device="cpu")
+        except Exception as exc:
+            st.error(f"Recognition error: {exc}")
+            return
+
+    if result.get("success") and result.get("annotated_image") is not None:
+        st.image(
+            cv2.cvtColor(result["annotated_image"], cv2.COLOR_BGR2RGB),
+            caption=f"{caption} (Model: {Path(result.get('model_used', '')).name})",
+            width="stretch"
+        )
+        detections = result.get("detections", [])
+        if detections:
+            top = detections[0]
+            st.session_state["latest_detection"] = {
+                "plate_number": top.get("plate_number", "—"),
+                "raw_text": top.get("raw_text") or top.get("plate_number", "—"),
+                "confidence": f"{top.get('ocr_confidence', 0.0):.1%}",
+                "verification_status": top.get("verification_status", "VALID_INDIAN_PLATE"),
+                "timestamp": time.strftime("%Y-%m-%d %H:%M:%S")
+            }
+            st.success(f"Recognized: **{top.get('plate_number')}** ({top.get('verification_status')})")
+        else:
+            st.info("No license plate detected in this image.")
+    else:
+        st.warning("No license plate detected in this image.")
+
+
+def _render_latest_detection_banner() -> None:
+    """Render the high-contrast Latest Live Detection banner matching the initial dashboard."""
+    det = st.session_state.get("latest_detection")
+    if det:
+        plate = det.get("plate_number", "—")
+        raw = det.get("raw_text", "—")
+        conf = det.get("confidence", "—")
+        status = det.get("verification_status", "VALID_INDIAN_PLATE")
+        ts = det.get("timestamp", "Just now")
+        if "VALID" in status or status == "CONFIRMED":
+            badge_cls = "badge-valid"
+        elif "PENDING" in status or "MANUAL" in status:
+            badge_cls = "badge-pending"
+        else:
+            badge_cls = "badge-rejected"
+    else:
+        plate = "Waiting for vehicle..."
+        raw = "—"
+        conf = "—"
+        status = "IDLE"
+        ts = "—"
+        badge_cls = "badge-idle"
+
+    st.html(
+        f"""
+        <div class="latest-detection-card">
+            <div class="latest-header">
+                <span class="pulse-indicator"></span>
+                <h4>Latest Detection</h4>
+                <span class="time-badge">{ts}</span>
+            </div>
+            <div class="latest-body">
+                <div class="latest-plate-box">
+                    <span class="plate-text">{plate}</span>
+                </div>
+                <div class="latest-meta">
+                    <div><strong>Raw OCR:</strong> <span>{raw}</span></div>
+                    <div><strong>Confidence:</strong> <span>{conf}</span></div>
+                    <div><strong>Status:</strong> <span class="badge {badge_cls}">{status}</span></div>
+                </div>
+            </div>
+        </div>
+        """
+    )
+
+
 def _render_dashboard() -> None:
-    st.title("ANPR Dashboard")
-    st.caption("Live metrics from the configured SQLite database.")
+    """Initial Surveillance Dashboard matching templates/index.html."""
+    # Top Header
+    st.html(
+        """
+        <div class="app-header-box">
+            <div class="brand-info">
+                <div class="logo-icon">🚘</div>
+                <div>
+                    <h2>AI-Based Automatic Number Plate Recognition</h2>
+                    <p class="subtitle">Real-Time YOLOv8 & EasyOCR Surveillance Dashboard</p>
+                </div>
+            </div>
+            <div class="system-status">
+                <span class="status-pill online">
+                    <span style="font-size: 0.65rem; color: #10b981;">●</span> Surveillance Active
+                </span>
+            </div>
+        </div>
+        """
+    )
 
+    # 5 KPI Stat Cards matching index.html
     stats = get_summary_stats()
-    metric_specs = [
-        ("Total detections", "total_detected"),
-        ("Today's detections", "today_entries"),
-        ("Valid plates", "valid_plates"),
-        ("Pending review", "pending_verification"),
-        ("Rejected", "rejected_detections"),
-    ]
-    columns = st.columns(len(metric_specs))
-    for column, (label, key) in zip(columns, metric_specs):
-        column.metric(label, stats[key])
+    st.html(
+        f"""
+        <div class="stats-grid">
+            <div class="stat-card">
+                <div class="stat-icon blue">📷</div>
+                <div class="stat-info">
+                    <h3>{stats['total_detected']}</h3>
+                    <p>Total Vehicles Detected</p>
+                </div>
+            </div>
+            <div class="stat-card">
+                <div class="stat-icon purple">📅</div>
+                <div class="stat-info">
+                    <h3>{stats['today_entries']}</h3>
+                    <p>Today's Vehicle Entries</p>
+                </div>
+            </div>
+            <div class="stat-card">
+                <div class="stat-icon green">🛡️</div>
+                <div class="stat-info">
+                    <h3>{stats['valid_plates']}</h3>
+                    <p>Validated Plates</p>
+                </div>
+            </div>
+            <div class="stat-card">
+                <div class="stat-icon amber">⚠️</div>
+                <div class="stat-info">
+                    <h3>{stats['pending_verification']}</h3>
+                    <p>Pending Verification</p>
+                </div>
+            </div>
+            <div class="stat-card">
+                <div class="stat-icon red">🚫</div>
+                <div class="stat-info">
+                    <h3>{stats['rejected_detections']}</h3>
+                    <p>Rejected Detections</p>
+                </div>
+            </div>
+        </div>
+        """
+    )
 
-    st.subheader("Recent detections")
-    _render_records(get_all_records(limit=10), height=420)
+    # 2-Column Split Grid (Left: Live Monitoring, Right: Vehicle Log History)
+    col_left, col_right = st.columns([1.15, 1.0], gap="large")
+
+    with col_left:
+        st.markdown("### 📹 Live Camera & Recognition")
+        cam_tabs = st.tabs(["🎥 Live Camera (WebRTC)", "📱 Mobile Camera", "📁 Upload Image", "🚗 Test Sample Cars"])
+
+        with cam_tabs[0]:
+            _render_live_camera()
+
+        with cam_tabs[1]:
+            st.caption("Capture a still photo with your phone or laptop camera.")
+            mobile_file = st.camera_input("Capture vehicle photo", key="dash_mobile_cam")
+            if mobile_file:
+                _process_and_show_image(mobile_file.getvalue(), "Mobile Camera Capture")
+
+        with cam_tabs[2]:
+            st.caption("Upload any vehicle photo (JPG, PNG up to 15MB).")
+            upload_file = st.file_uploader("Select vehicle image", type=["jpg", "jpeg", "png"], key="dash_uploader")
+            if upload_file:
+                _process_and_show_image(upload_file.getvalue(), "Uploaded Image")
+
+        with cam_tabs[3]:
+            st.caption("Click to immediately run ANPR on real Indian test vehicles:")
+            sample_cars = {
+                "Car (Maharashtra)": "test_images/sample_car_1.jpg",
+                "Commercial Truck (Karnataka)": "test_images/sample_commercial_2.jpg",
+                "Daylight Sedan (Delhi)": "test_images/scene1_front_daylight.jpg",
+                "Angled Vehicle (Telangana)": "test_images/scene4_angled_approach.jpg",
+                "Night / Low-Light (Haryana)": "test_images/scene5_low_light_night.jpg"
+            }
+            sample_pick = st.selectbox("Choose sample vehicle to test", list(sample_cars.keys()), key="sample_car_pick")
+            if st.button("🚀 Run ANPR Recognition on Sample", type="primary", key="btn_run_sample"):
+                sample_file = APP_DIR / sample_cars[sample_pick]
+                if sample_file.exists():
+                    _process_and_show_image(sample_file.read_bytes(), sample_pick)
+
+        # Render Latest Live Detection Banner underneath
+        _render_latest_detection_banner()
+
+    with col_right:
+        st.markdown("### 🕒 Vehicle Log History")
+        search_kw = st.text_input("🔍 Search plate (e.g. KA25)...", key="dash_search_input")
+        
+        c_filter1, c_filter2 = st.columns(2)
+        with c_filter1:
+            stat_choice = st.selectbox(
+                "Filter Status",
+                ["ALL", "VALID_INDIAN_PLATE", "PENDING_RECHECK", "MANUAL_VERIFICATION", "CONFIRMED", "REJECTED", "REJECTED_INVALID_FORMAT", "REJECTED_WATERMARK", "UNREADABLE"],
+                key="dash_status_select"
+            )
+        with c_filter2:
+            max_rows = st.selectbox("Show Records", [25, 50, 100, 200], index=0, key="dash_limit_select")
+
+        current_records = search_and_filter_records(
+            search_query=search_kw,
+            date_filter="",
+            status_filter=stat_choice,
+            limit=int(max_rows)
+        )
+        _render_records(current_records, height=380)
+
+        # Quick Review & Audit Form
+        with st.expander("✏️ Quick Record Review & Manual Audit", expanded=False):
+            if current_records:
+                record_ids = [r["id"] for r in current_records]
+                sel_id = st.selectbox(
+                    "Select record to review",
+                    record_ids,
+                    format_func=lambda rid: f"Record #{rid}: {next((r['plate_number'] for r in current_records if r['id'] == rid), '')}"
+                )
+                rec_data = get_record_by_id(int(sel_id))
+                if rec_data:
+                    st.write(f"**Plate:** `{rec_data['plate_number']}` | **Status:** `{rec_data['verification_status']}` | **Raw OCR:** `{rec_data.get('raw_text', '')}`")
+                    c_ed1, c_ed2 = st.columns(2)
+                    with c_ed1:
+                        new_p = st.text_input("Corrected Plate", value=rec_data["plate_number"], key="quick_plate_in").strip().upper()
+                    with c_ed2:
+                        new_dec = st.selectbox("Action", ["CONFIRM", "REJECT"], key="quick_dec_in")
+                    audit_note = st.text_input("Audit Notes", placeholder="Reason for change...", key="quick_audit_note")
+                    if st.button("Save Verification", type="primary", key="btn_quick_save"):
+                        dec_status = "CONFIRMED" if new_dec == "CONFIRM" else "REJECTED"
+                        if update_record_manual_verification(int(sel_id), new_p, dec_status, audit_note):
+                            st.success("Verification saved!")
+                            st.rerun()
 
 
 def _render_image_recognition() -> None:
@@ -649,40 +880,216 @@ def _render_about() -> None:
 
 def main() -> None:
     st.set_page_config(
-        page_title="Indian ANPR | AI Dashboard",
+        page_title="AI-Based Indian ANPR Surveillance Dashboard",
         page_icon="🚘",
         layout="wide",
-        initial_sidebar_state="expanded"
+        initial_sidebar_state="collapsed"
     )
-    st.markdown(
+    st.html(
         """
+        <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
         <style>
-        .stApp { background: linear-gradient(150deg, #07120f 0%, #101915 55%, #0c1110 100%); }
-        [data-testid="stSidebar"] { background: #0a110e; border-right: 1px solid #20352c; }
-        [data-testid="stMetric"] {
-            background: #101c17; border: 1px solid #234436; padding: 16px;
+        .stApp {
+            background-color: #0b1120;
+            color: #f1f5f9;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        }
+        [data-testid="stSidebar"] {
+            background-color: #0f172a;
+            border-right: 1px solid #1e293b;
+        }
+        
+        /* App Header Box */
+        .app-header-box {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            padding: 16px 20px;
+            background: #111a2e;
+            border: 1px solid #1e293b;
             border-radius: 12px;
+            margin-bottom: 20px;
         }
-        [data-testid="stMetricValue"] { color: #70e0a1; }
-        .stButton > button[kind="primary"], .stDownloadButton > button {
-            background: #15945d; border-color: #15945d; color: white;
+        .brand-info {
+            display: flex;
+            align-items: center;
+            gap: 14px;
         }
-        @media (max-width: 640px) {
-            .block-container { padding-left: 0.75rem; padding-right: 0.75rem; }
-            [data-testid="stHorizontalBlock"] { flex-wrap: wrap; gap: 0.75rem; }
-            [data-testid="stHorizontalBlock"] > [data-testid="stColumn"] {
-                min-width: 100% !important;
-            }
-            [data-testid="stRadio"] [role="radiogroup"] { flex-wrap: wrap; }
+        .logo-icon {
+            font-size: 2rem;
+            color: #3b82f6;
+        }
+        .brand-info h2 {
+            font-size: 1.35rem;
+            font-weight: 700;
+            margin: 0;
+            color: #fff;
+        }
+        .brand-info .subtitle {
+            font-size: 0.82rem;
+            color: #94a3b8;
+            margin: 2px 0 0 0;
+        }
+        .status-pill {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            padding: 5px 12px;
+            border-radius: 999px;
+            font-size: 0.78rem;
+            font-weight: 600;
+        }
+        .status-pill.online {
+            background: rgba(16, 185, 129, 0.15);
+            color: #10b981;
+            border: 1px solid rgba(16, 185, 129, 0.3);
+        }
+
+        /* 5 Stat Cards Grid */
+        .stats-grid {
+            display: grid;
+            grid-template-columns: repeat(5, 1fr);
+            gap: 12px;
+            margin-bottom: 24px;
+        }
+        @media (max-width: 992px) {
+            .stats-grid { grid-template-columns: repeat(2, 1fr); }
+            .app-header-box { flex-direction: column; align-items: flex-start; gap: 12px; }
+        }
+        .stat-card {
+            background: #111a2e;
+            border: 1px solid #1e293b;
+            border-radius: 12px;
+            padding: 16px 18px;
+            display: flex;
+            align-items: center;
+            gap: 14px;
+            transition: transform 0.2s;
+        }
+        .stat-card:hover {
+            transform: translateY(-2px);
+            border-color: #334155;
+        }
+        .stat-icon {
+            width: 44px;
+            height: 44px;
+            border-radius: 10px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-size: 1.3rem;
+            flex-shrink: 0;
+        }
+        .stat-icon.blue   { background: rgba(59, 130, 246, 0.15); color: #3b82f6; }
+        .stat-icon.purple { background: rgba(168, 85, 247, 0.15); color: #a855f7; }
+        .stat-icon.green  { background: rgba(16, 185, 129, 0.15); color: #10b981; }
+        .stat-icon.amber  { background: rgba(245, 158, 11, 0.15); color: #f59e0b; }
+        .stat-icon.red    { background: rgba(239, 68, 68, 0.15); color: #ef4444; }
+
+        .stat-info h3 {
+            font-size: 1.6rem;
+            font-weight: 700;
+            line-height: 1.1;
+            margin: 0;
+            color: #fff;
+        }
+        .stat-info p {
+            color: #94a3b8;
+            font-size: 0.8rem;
+            margin: 4px 0 0 0;
+        }
+
+        /* Latest Detection Banner */
+        .latest-detection-card {
+            margin-top: 18px;
+            background-color: #111a2e;
+            border: 1px solid #1e293b;
+            border-radius: 10px;
+            padding: 14px 18px;
+        }
+        .latest-header {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            margin-bottom: 10px;
+        }
+        .pulse-indicator {
+            width: 8px;
+            height: 8px;
+            background-color: #10b981;
+            border-radius: 50%;
+            box-shadow: 0 0 8px #10b981;
+            animation: pulse-ring 1.5s infinite;
+        }
+        @keyframes pulse-ring {
+            0% { transform: scale(0.95); opacity: 0.7; }
+            50% { transform: scale(1.3); opacity: 1; }
+            100% { transform: scale(0.95); opacity: 0.7; }
+        }
+        .latest-header h4 {
+            font-size: 0.95rem;
+            font-weight: 600;
+            margin: 0;
+            flex: 1;
+            color: #e2e8f0;
+        }
+        .time-badge {
+            font-size: 0.78rem;
+            color: #94a3b8;
+        }
+        .latest-body {
+            display: flex;
+            align-items: center;
+            gap: 18px;
+            flex-wrap: wrap;
+        }
+        .latest-plate-box {
+            background-color: #034870;
+            border: 2px solid #3b82f6;
+            padding: 8px 18px;
+            border-radius: 6px;
+        }
+        .plate-text {
+            font-size: 1.3rem;
+            font-family: monospace;
+            font-weight: 700;
+            letter-spacing: 1.5px;
+            color: #fff;
+        }
+        .latest-meta {
+            font-size: 0.85rem;
+            color: #cbd5e1;
+            display: flex;
+            flex-direction: column;
+            gap: 3px;
+        }
+        .badge {
+            display: inline-block;
+            padding: 3px 8px;
+            border-radius: 4px;
+            font-weight: 700;
+            font-size: 0.75rem;
+            letter-spacing: 0.03em;
+        }
+        .badge-valid    { background: #16a34a; color: #fff; }
+        .badge-pending  { background: #d97706; color: #fff; }
+        .badge-rejected { background: #dc2626; color: #fff; }
+        .badge-idle     { background: #475569; color: #cbd5e1; }
+
+        /* General Button Styling */
+        .stButton > button[kind="primary"] {
+            background: #2563eb;
+            border-color: #2563eb;
+            color: white;
+            font-weight: 600;
         }
         </style>
-        """,
-        unsafe_allow_html=True
+        """
     )
 
     with st.sidebar:
         st.markdown("## 🚘 Indian ANPR")
-        st.caption("AI vehicle recognition dashboard")
+        st.caption("AI Surveillance & Recognition Portal")
         page = st.radio(
             "Navigation",
             [
